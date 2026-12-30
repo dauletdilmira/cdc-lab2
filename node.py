@@ -23,7 +23,9 @@ class Chat:
         self.clock = 0              # Lamport clock: one number
         self.vc = {}                # vector clock: one counter per node, a missing node counts as 0
         self.log = []               # messages in the order this node received them
-        self.seen_ids = set()       # ids of all messages in the log, to ignore duplicates
+        self.counts = {}            # how many messages from each node are in the log
+        self.waiting = []           # messages that arrived before a message they depend on
+        self.seen_ids = set()       # ids of all messages that arrived, to ignore duplicates
 
     def say(self, text):
         """Send event: add 1 to both clocks, log the message and queue it for every other node."""
@@ -31,27 +33,45 @@ class Chat:
             self.clock += 1
             self.vc[NODE_ID] = self.vc.get(NODE_ID, 0) + 1
             message = {"id": str(uuid.uuid4()), "text": text, "from": NODE_ID,
-                       "lamport": self.clock, "vc": dict(self.vc)}      # a copy: self.vc keeps changing
+                       "lamport": self.clock,
+                       "vc": dict(self.vc),             # a copy: self.vc keeps changing
+                       "seen": dict(self.counts)}       # what this node had in its log before sending
             self.seen_ids.add(message["id"])
-            self.log.append(message)
+            self.append(message)
             for outbox in OUTBOXES.values():
                 outbox.put(message)     # inside the lock, so every outbox keeps the sending order
             return message
 
     def receive(self, message):
-        """Receive event: take the maximum of the clocks, then add 1. A duplicate is not an event."""
+        """Keep a new message aside, then show every waiting message whose turn has come."""
         with self.lock:
             if message["id"] in self.seen_ids:
                 return
             self.seen_ids.add(message["id"])
-            self.clock = max(self.clock, message["lamport"]) + 1
-            for node, count in message["vc"].items():
-                self.vc[node] = max(self.vc.get(node, 0), count)
-            self.vc[NODE_ID] = self.vc.get(NODE_ID, 0) + 1
-            self.log.append(message)
+            self.waiting.append(message)
+            while (ready := next(filter(self.can_show, self.waiting), None)) is not None:
+                self.waiting.remove(ready)
+                self.show(ready)        # may unblock others, so look through all of them again
+
+    def can_show(self, message):
+        """True if this log has at least as many messages from every node as the sender had."""
+        return all(self.counts.get(node, 0) >= count for node, count in message["seen"].items())
+
+    def show(self, message):
+        """Receive event: take the maximum of the clocks, then add 1. It happens now, not on arrival."""
+        self.clock = max(self.clock, message["lamport"]) + 1
+        for node, count in message["vc"].items():
+            self.vc[node] = max(self.vc.get(node, 0), count)
+        self.vc[NODE_ID] = self.vc.get(NODE_ID, 0) + 1
+        self.append(message)
+
+    def append(self, message):
+        """Add a message to the log and count it for its sender."""
+        self.log.append(message)
+        self.counts[message["from"]] = self.counts.get(message["from"], 0) + 1
 
     def messages(self):
-        """The log as the client sees it: without the internal id."""
+        """The log as the client sees it: without the internal id and seen."""
         with self.lock:
             return [{key: m[key] for key in ("text", "from", "lamport", "vc")} for m in self.log]
 
