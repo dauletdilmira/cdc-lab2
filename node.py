@@ -1,4 +1,4 @@
-"""One node of the replicated chat. All state is kept in memory."""
+"""One node of the replicated chat and key-value store. All state is kept in memory."""
 import http.client
 import json
 import os
@@ -7,6 +7,7 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
 
 NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
 PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
@@ -38,8 +39,7 @@ class Chat:
                        "seen": dict(self.counts)}       # what this node had in its log before sending
             self.seen_ids.add(message["id"])
             self.append(message)
-            for outbox in OUTBOXES.values():
-                outbox.put(message)     # inside the lock, so every outbox keeps the sending order
+            broadcast("/internal/message", message)     # inside the lock, to keep the sending order
             return message
 
     def receive(self, message):
@@ -76,6 +76,54 @@ class Chat:
             return [{key: m[key] for key in ("text", "from", "lamport", "vc")} for m in self.log]
 
 
+def covers(x, y):
+    """True if vector clock x is equal to y or after it: no counter of y is larger."""
+    return all(x.get(node, 0) >= count for node, count in y.items())
+
+
+class Store:
+    """The key-value store. Each version has its own vector clock, which counts only writes to its key."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.versions = {}          # key -> list of concurrent versions {"value": ..., "vc": {...}}
+        self.last_counter = {}      # key -> the last counter this node used for this key
+
+    def get(self, key):
+        with self.lock:
+            return list(self.versions.get(key, []))
+
+    def put(self, key, value, context):
+        """A client's write: the new clock is the context with this node's own counter raised."""
+        with self.lock:
+            # The client's context can be old, so also look at the last counter used here.
+            # Otherwise two different versions could get the same clock.
+            counter = max(self.last_counter.get(key, 0), context.get(NODE_ID, 0)) + 1
+            self.last_counter[key] = counter
+            version = {"value": value, "vc": {**context, NODE_ID: counter}}
+            self.add(key, version)
+            broadcast("/internal/kv", {"key": key, "version": version})
+            return version
+
+    def replicate(self, key, version):
+        """A copy of a write from another node: its clock stays the same."""
+        with self.lock:
+            self.add(key, version)
+
+    def add(self, key, new):
+        """Keep a version unless another one is after it. Concurrent versions all stay: a conflict."""
+        current = self.versions.get(key, [])
+        if any(covers(old["vc"], new["vc"]) for old in current):
+            return                  # a duplicate, or an old version that arrived late
+        self.versions[key] = [old for old in current if not covers(new["vc"], old["vc"])] + [new]
+
+
+def broadcast(path, body):
+    """Queue a request for every other node. Returns at once, the background threads send it."""
+    for outbox in OUTBOXES.values():
+        outbox.put((path, body))
+
+
 def post(peer, path, body):
     """Send one JSON request to another node. True only if that node confirmed it."""
     connection = http.client.HTTPConnection(peer, timeout=SEND_TIMEOUT)
@@ -89,19 +137,20 @@ def post(peer, path, body):
 
 
 def deliver_forever(peer, outbox):
-    """Background thread, one per peer: send queued messages in order, retry each until confirmed.
+    """Background thread, one per peer: send queued requests in order, retry each until confirmed.
 
-    If only the confirmation is lost, the peer gets the message again and ignores it by its id.
-    Retrying plus ignoring duplicates means that every message arrives exactly once.
+    If only the confirmation is lost, the peer gets the request again and must ignore it: a chat message
+    by its id, a stored version by its clock. So retrying never adds anything twice.
     """
     while True:
-        message = outbox.get()
-        while not post(peer, "/internal/message", message):
+        path, body = outbox.get()
+        while not post(peer, path, body):
             time.sleep(RETRY_DELAY)
 
 
 OUTBOXES = {peer: queue.Queue() for peer in PEERS}
 CHAT = Chat()
+STORE = Store()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -116,12 +165,17 @@ class Handler(BaseHTTPRequestHandler):
     def body(self):
         return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
 
+    def key(self):
+        return unquote(self.path.removeprefix("/kv/"))
+
     def do_GET(self):
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
         if self.path == "/log":
             return self.reply(200, {"messages": CHAT.messages()})
-        self.reply(404, {"error": "not found"})             # TODO: /kv/<key> (Part 4)
+        if self.path.startswith("/kv/"):
+            return self.reply(200, {"versions": STORE.get(self.key())})
+        self.reply(404, {"error": "not found"})
 
     def do_POST(self):
         body = self.body()
@@ -130,10 +184,16 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/internal/message":                # from another node, not from a client
             CHAT.receive(body)
             return self.reply(200, {})
+        if self.path == "/internal/kv":                     # from another node, not from a client
+            STORE.replicate(body["key"], body["version"])
+            return self.reply(200, {})
         self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        body = self.body()
+        if self.path.startswith("/kv/"):
+            return self.reply(200, STORE.put(self.key(), body["value"], body.get("context") or {}))
+        self.reply(404, {"error": "not found"})
 
     def log_message(self, *args):
         pass
