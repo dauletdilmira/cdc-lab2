@@ -1,4 +1,4 @@
-"""One node of the replicated chat and key-value store. All state is kept in memory."""
+"""One node of the replicated chat, key-value store and bank. All state is kept in memory."""
 import http.client
 import json
 import os
@@ -10,10 +10,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 
 NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
-PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
+PEERS = {address.split(":")[0]: address         # e.g. {"node-b": "node-b:8000", "node-c": "node-c:8000"}
+         for address in os.environ["PEERS"].split(",")}
 
 SEND_TIMEOUT = 1.0      # seconds; connections to a cut node hang, so never wait longer than this
 RETRY_DELAY = 0.2       # seconds between two attempts to reach the same node
+START_BALANCE = 1000
 
 
 class Chat:
@@ -118,15 +120,81 @@ class Store:
         self.versions[key] = [old for old in current if not covers(new["vc"], old["vc"])] + [new]
 
 
+class Bank:
+    """This node's account and the Chandy-Lamport snapshots of all accounts.
+
+    The algorithm needs channels that keep the order: a marker must not overtake money that was sent
+    before it. The outboxes do that, because each one sends a request only after the previous one was
+    confirmed. Queue money and markers inside the lock, so they are queued in the order they happened.
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.balance = START_BALANCE
+        self.seen_ids = set()       # ids of all transfers that arrived, to ignore duplicates
+        self.snapshots = {}         # id -> {"balance": ..., "in_flight": {peer: [...]}, "open": {peers}}
+
+    def get_balance(self):
+        with self.lock:
+            return self.balance
+
+    def transfer(self, to, amount):
+        """The money leaves this account at once. Until it arrives, it is in flight."""
+        with self.lock:
+            self.balance -= amount
+            OUTBOXES[to].put(("/internal/transfer",
+                              {"id": str(uuid.uuid4()), "from": NODE_ID, "amount": amount}))
+
+    def receive(self, transfer):
+        """Add the money. A snapshot still waiting for this sender's marker records it as in flight."""
+        with self.lock:
+            if transfer["id"] in self.seen_ids:
+                return
+            self.seen_ids.add(transfer["id"])
+            self.balance += transfer["amount"]
+            for snapshot in self.snapshots.values():
+                if transfer["from"] in snapshot["open"]:
+                    snapshot["in_flight"][transfer["from"]].append(transfer["amount"])
+
+    def start_snapshot(self):
+        with self.lock:
+            snapshot_id = str(uuid.uuid4())
+            self.record(snapshot_id)
+            return snapshot_id
+
+    def receive_marker(self, snapshot_id, sender):
+        """The first marker makes this node record its balance. Every marker closes its sender's channel:
+        all money that the sender sent before its own recording has arrived."""
+        with self.lock:
+            if snapshot_id not in self.snapshots:
+                self.record(snapshot_id)
+            self.snapshots[snapshot_id]["open"].discard(sender)     # a duplicate marker changes nothing
+
+    def record(self, snapshot_id):
+        """Record the balance, start listening on every channel and send a marker to every other node."""
+        self.snapshots[snapshot_id] = {"balance": self.balance, "in_flight": {peer: [] for peer in PEERS},
+                                       "open": set(PEERS)}
+        broadcast("/internal/marker", {"id": snapshot_id, "from": NODE_ID})
+
+    def get_snapshot(self, snapshot_id):
+        """What this node recorded, or None if it does not know the id. Done when every channel is closed."""
+        with self.lock:
+            snapshot = self.snapshots.get(snapshot_id)
+            if snapshot is None:
+                return None
+            return {"done": not snapshot["open"], "balance": snapshot["balance"],
+                    "in_flight": {peer: list(amounts) for peer, amounts in snapshot["in_flight"].items()}}
+
+
 def broadcast(path, body):
     """Queue a request for every other node. Returns at once, the background threads send it."""
     for outbox in OUTBOXES.values():
         outbox.put((path, body))
 
 
-def post(peer, path, body):
+def post(address, path, body):
     """Send one JSON request to another node. True only if that node confirmed it."""
-    connection = http.client.HTTPConnection(peer, timeout=SEND_TIMEOUT)
+    connection = http.client.HTTPConnection(address, timeout=SEND_TIMEOUT)
     try:
         connection.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
         return connection.getresponse().status == 200
@@ -136,21 +204,22 @@ def post(peer, path, body):
         connection.close()
 
 
-def deliver_forever(peer, outbox):
+def deliver_forever(address, outbox):
     """Background thread, one per peer: send queued requests in order, retry each until confirmed.
 
     If only the confirmation is lost, the peer gets the request again and must ignore it: a chat message
-    by its id, a stored version by its clock. So retrying never adds anything twice.
+    or a transfer by its id, a stored version by its clock. So retrying never adds anything twice.
     """
     while True:
         path, body = outbox.get()
-        while not post(peer, path, body):
+        while not post(address, path, body):
             time.sleep(RETRY_DELAY)
 
 
 OUTBOXES = {peer: queue.Queue() for peer in PEERS}
 CHAT = Chat()
 STORE = Store()
+BANK = Bank()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -175,6 +244,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"messages": CHAT.messages()})
         if self.path.startswith("/kv/"):
             return self.reply(200, {"versions": STORE.get(self.key())})
+        if self.path == "/balance":
+            return self.reply(200, {"balance": BANK.get_balance()})
+        if self.path.startswith("/snapshot/"):
+            snapshot = BANK.get_snapshot(self.path.removeprefix("/snapshot/"))
+            if snapshot is not None:
+                return self.reply(200, snapshot)
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
@@ -186,6 +261,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {})
         if self.path == "/internal/kv":                     # from another node, not from a client
             STORE.replicate(body["key"], body["version"])
+            return self.reply(200, {})
+        if self.path == "/transfer":
+            if body["to"] not in PEERS:
+                return self.reply(400, {"error": "unknown node"})
+            BANK.transfer(body["to"], body["amount"])
+            return self.reply(200, {})
+        if self.path == "/snapshot":
+            return self.reply(200, {"id": BANK.start_snapshot()})
+        if self.path == "/internal/transfer":               # from another node, not from a client
+            BANK.receive(body)
+            return self.reply(200, {})
+        if self.path == "/internal/marker":                 # from another node, not from a client
+            BANK.receive_marker(body["id"], body["from"])
             return self.reply(200, {})
         self.reply(404, {"error": "not found"})
 
@@ -199,6 +287,6 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-for peer, outbox in OUTBOXES.items():
-    threading.Thread(target=deliver_forever, args=(peer, outbox), daemon=True).start()
+for peer, address in PEERS.items():
+    threading.Thread(target=deliver_forever, args=(address, OUTBOXES[peer]), daemon=True).start()
 ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
