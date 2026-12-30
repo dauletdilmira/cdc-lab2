@@ -1,10 +1,81 @@
-"""One node. Start from this file or replace it: any language is fine, only the HTTP API counts."""
+"""One node of the replicated chat. All state is kept in memory."""
+import http.client
 import json
 import os
+import queue
+import threading
+import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
 PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
+
+SEND_TIMEOUT = 1.0      # seconds; connections to a cut node hang, so never wait longer than this
+RETRY_DELAY = 0.2       # seconds between two attempts to reach the same node
+
+
+class Chat:
+    """The message log and the Lamport clock. One lock protects both, because they change together."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.clock = 0
+        self.log = []               # messages in the order this node received them
+        self.seen_ids = set()       # ids of all messages in the log, to ignore duplicates
+
+    def say(self, text):
+        """Send event: add 1 to the clock, log the message and queue it for every other node."""
+        with self.lock:
+            self.clock += 1
+            message = {"id": str(uuid.uuid4()), "text": text, "from": NODE_ID, "lamport": self.clock}
+            self.seen_ids.add(message["id"])
+            self.log.append(message)
+            for outbox in OUTBOXES.values():
+                outbox.put(message)     # inside the lock, so every outbox keeps the sending order
+            return message
+
+    def receive(self, message):
+        """Receive event: clock = max(own, received) + 1. A duplicate is not an event."""
+        with self.lock:
+            if message["id"] in self.seen_ids:
+                return
+            self.seen_ids.add(message["id"])
+            self.clock = max(self.clock, message["lamport"]) + 1
+            self.log.append(message)
+
+    def messages(self):
+        """The log as the client sees it: without the internal id."""
+        with self.lock:
+            return [{"text": m["text"], "from": m["from"], "lamport": m["lamport"]} for m in self.log]
+
+
+def post(peer, path, body):
+    """Send one JSON request to another node. True only if that node confirmed it."""
+    connection = http.client.HTTPConnection(peer, timeout=SEND_TIMEOUT)
+    try:
+        connection.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+        return connection.getresponse().status == 200
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
+def deliver_forever(peer, outbox):
+    """Background thread, one per peer: send queued messages in order, retry each until confirmed.
+
+    If only the confirmation is lost, the peer gets the message again and ignores it by its id.
+    Retrying plus ignoring duplicates means that every message arrives exactly once.
+    """
+    while True:
+        message = outbox.get()
+        while not post(peer, "/internal/message", message):
+            time.sleep(RETRY_DELAY)
+
+
+OUTBOXES = {peer: queue.Queue() for peer in PEERS}
+CHAT = Chat()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -22,10 +93,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
-        self.reply(404, {"error": "not implemented"})       # TODO: /log (Part 1), /kv/<key> (Part 4)
+        if self.path == "/log":
+            return self.reply(200, {"messages": CHAT.messages()})
+        self.reply(404, {"error": "not found"})             # TODO: /kv/<key> (Part 4)
 
     def do_POST(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /say (Part 1)
+        body = self.body()
+        if self.path == "/say":
+            return self.reply(200, {"lamport": CHAT.say(body["text"])["lamport"]})
+        if self.path == "/internal/message":                # from another node, not from a client
+            CHAT.receive(body)
+            return self.reply(200, {})
+        self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
         self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
@@ -34,4 +113,6 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+for peer, outbox in OUTBOXES.items():
+    threading.Thread(target=deliver_forever, args=(peer, outbox), daemon=True).start()
 ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
