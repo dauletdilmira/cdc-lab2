@@ -16,19 +16,22 @@ RETRY_DELAY = 0.2       # seconds between two attempts to reach the same node
 
 
 class Chat:
-    """The message log and the Lamport clock. One lock protects both, because they change together."""
+    """The message log and both clocks. One lock protects them, because they change together."""
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.clock = 0
+        self.clock = 0              # Lamport clock: one number
+        self.vc = {}                # vector clock: one counter per node, a missing node counts as 0
         self.log = []               # messages in the order this node received them
         self.seen_ids = set()       # ids of all messages in the log, to ignore duplicates
 
     def say(self, text):
-        """Send event: add 1 to the clock, log the message and queue it for every other node."""
+        """Send event: add 1 to both clocks, log the message and queue it for every other node."""
         with self.lock:
             self.clock += 1
-            message = {"id": str(uuid.uuid4()), "text": text, "from": NODE_ID, "lamport": self.clock}
+            self.vc[NODE_ID] = self.vc.get(NODE_ID, 0) + 1
+            message = {"id": str(uuid.uuid4()), "text": text, "from": NODE_ID,
+                       "lamport": self.clock, "vc": dict(self.vc)}      # a copy: self.vc keeps changing
             self.seen_ids.add(message["id"])
             self.log.append(message)
             for outbox in OUTBOXES.values():
@@ -36,18 +39,21 @@ class Chat:
             return message
 
     def receive(self, message):
-        """Receive event: clock = max(own, received) + 1. A duplicate is not an event."""
+        """Receive event: take the maximum of the clocks, then add 1. A duplicate is not an event."""
         with self.lock:
             if message["id"] in self.seen_ids:
                 return
             self.seen_ids.add(message["id"])
             self.clock = max(self.clock, message["lamport"]) + 1
+            for node, count in message["vc"].items():
+                self.vc[node] = max(self.vc.get(node, 0), count)
+            self.vc[NODE_ID] = self.vc.get(NODE_ID, 0) + 1
             self.log.append(message)
 
     def messages(self):
         """The log as the client sees it: without the internal id."""
         with self.lock:
-            return [{"text": m["text"], "from": m["from"], "lamport": m["lamport"]} for m in self.log]
+            return [{key: m[key] for key in ("text", "from", "lamport", "vc")} for m in self.log]
 
 
 def post(peer, path, body):
